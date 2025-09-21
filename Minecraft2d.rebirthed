@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>2D Minecraft-Like Game</title>
+<style>
+  body { margin: 0; background: #87ceeb; user-select: none; overflow: hidden; }
+  canvas { background: #7ec850; display: block; margin: auto; }
+  #hotbar {
+    position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.6); padding: 8px 12px; border-radius: 8px;
+    display: flex; gap: 10px; user-select: none;
+  }
+  .slot {
+    width: 40px; height: 40px; background: #333; border: 2px solid #555;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; border-radius: 5px;
+  }
+  .slot.selected {
+    border-color: #ffd700;
+    box-shadow: 0 0 8px #ffd700;
+  }
+  .slot img {
+    width: 32px; height: 32px;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="game" width="640" height="480"></canvas>
+<div id="hotbar"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const width = canvas.width;
+  const height = canvas.height;
+
+  // Tile size
+  const TILE = 32;
+
+  // World dimensions
+  const WORLD_W = 20;
+  const WORLD_H = 15;
+
+  // Tiles: 0 = empty, 1 = dirt, 2 = grass, 3 = stone
+  const TILE_TYPES = {
+    0: { color: '#87ceeb' }, // sky
+    1: { color: '#7b4f1d' }, // dirt brown
+    2: { color: '#3cb043' }, // grass green
+    3: { color: '#666666' }  // stone gray
+  };
+
+  // Player state
+  const player = {
+    x: 10,
+    y: 7,
+    px: 10 * TILE,
+    py: 7 * TILE,
+    speed: 3,
+    width: 28,
+    height: 28,
+    moving: { left: false, right: false, up: false, down: false },
+    selectedBlock: 2
+  };
+
+  // Inventory blocks for hotbar
+  const INVENTORY = [2, 1, 3]; // grass, dirt, stone
+
+  // World generation (simple: bottom 3 rows dirt, above grass)
+  const world = [];
+  for(let y=0; y<WORLD_H; y++) {
+    let row = [];
+    for(let x=0; x<WORLD_W; x++) {
+      if(y > WORLD_H - 4) row.push(1);
+      else if(y === WORLD_H - 4) row.push(2);
+      else row.push(0);
+    }
+    world.push(row);
+  }
+
+  // Add some stone patches randomly underground
+  for(let i=0; i<30; i++) {
+    let x = Math.floor(Math.random() * WORLD_W);
+    let y = WORLD_H - 3 - Math.floor(Math.random() * 3);
+    if(y >= 0 && y < WORLD_H && x >=0 && x < WORLD_W) {
+      world[y][x] = 3;
+    }
+  }
+
+  // Mobs
+  class Mob {
+    constructor(x, y, type='regular') {
+      this.x = x;
+      this.y = y;
+      this.px = x * TILE;
+      this.py = y * TILE;
+      this.width = 28;
+      this.height = 28;
+      this.type = type;
+      this.speed = (type === 'boss') ? 0.8 : 1.2;
+      this.stunned = false;
+      this.stunTime = 0;
+      this.color = (type === 'boss') ? '#ff4500' : '#000000';
+      this.moveCooldown = 0;
+    }
+    update(delta) {
+      if(this.stunned) {
+        this.stunTime -= delta;
+        if(this.stunTime <= 0) {
+          this.stunned = false;
+          this.stunTime = 0;
+        }
+        return;
+      }
+      this.moveCooldown -= delta;
+      if(this.moveCooldown <= 0) {
+        this.moveCooldown = 1 + Math.random() * 2;
+        // Random move direction (up, down, left, right)
+        let dirs = [
+          {dx:1, dy:0},
+          {dx:-1, dy:0},
+          {dx:0, dy:1},
+          {dx:0, dy:-1},
+          {dx:0, dy:0} // stay still sometimes
+        ];
+        let dir = dirs[Math.floor(Math.random()*dirs.length)];
+        let nx = this.x + dir.dx;
+        let ny = this.y + dir.dy;
+        if(nx >=0 && nx < WORLD_W && ny >=0 && ny < WORLD_H && world[ny][nx] === 0) {
+          this.x = nx;
+          this.y = ny;
+          this.px = this.x * TILE;
+          this.py = this.y * TILE;
+        }
+      }
+    }
+    draw(ctx) {
+      ctx.fillStyle = this.color;
+      ctx.fillRect(this.px + 2, this.py + 2, this.width, this.height);
+      // simple eyes
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(this.px + 8, this.py + 8, 5, 5);
+      ctx.fillRect(this.px + 18, this.py + 8, 5, 5);
+      // if stunned, draw stars
+      if(this.stunned) {
+        ctx.fillStyle = '#ffff00';
+        ctx.font = 'bold 16px Arial';
+        ctx.fillText('⭐', this.px + 8, this.py);
+      }
+    }
+    isClicked(mx, my) {
+      return (mx >= this.px && mx <= this.px + this.width &&
+              my >= this.py && my <= this.py + this.height);
+    }
+    stun() {
+      if(this.stunned) return;
+      this.stunned = true;
+      this.stunTime = (this.type === 'boss') ? 5 : 3;
+    }
+  }
+
+  // Create mobs
+  const mobs = [];
+  // Spawn 5 regular mobs randomly
+  for(let i=0; i<5; i++) {
+    let mx, my;
+    do {
+      mx = Math.floor(Math.random() * WORLD_W);
+      my = Math.floor(Math.random() * (WORLD_H - 4));
+    } while(world[my][mx] !== 0);
+    mobs.push(new Mob(mx, my, 'regular'));
+  }
+  // Spawn 1 boss mob randomly
+  let bmx, bmy;
+  do {
+    bmx = Math.floor(Math.random() * WORLD_W);
+    bmy = Math.floor(Math.random() * (WORLD_H - 4));
+  } while(world[bmy][bmx] !== 0);
+  mobs.push(new Mob(bmx, bmy, 'boss'));
+
+  // Input handling
+  const keys = {};
+  window.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+  });
+  window.addEventListener('keyup', e => {
+    keys[e.key.toLowerCase()] = false;
+  });
+
+  // Mouse state
+  let mouseX = 0;
+  let mouseY = 0;
+  canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = e.clientX - rect.left;
+    mouseY = e.clientY - rect.top;
+  });
+
+  canvas.addEventListener('click', e => {
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+
+    // First check if clicked mob nearby to stun
+    for(let mob of mobs) {
+      if(mob.isClicked(cx, cy)) {
+        // Check distance to player px,py
+        const dist = Math.hypot(mob.px - player.px, mob.py - player.py);
+        if(dist <= TILE * 2) {
+          mob.stun();
+          return; // only stun one mob per click
+        }
+      }
+    }
+
+    // Otherwise check blocks to mine or place
+    const tileX = Math.floor(cx / TILE);
+    const tileY = Math.floor(cy / TILE);
+
+    // Out of bounds check
+    if(tileX < 0 || tileX >= WORLD_W || tileY < 0 || tileY >= WORLD_H) return;
+
+    const blockHere = world[tileY][tileX];
+    const distToPlayer = Math.hypot(tileX - player.x, tileY - player.y);
+
+    if(blockHere !== 0 && distToPlayer <= 2) {
+      // Mine block
+      world[tileY][tileX] = 0;
+    } else if(blockHere === 0 && distToPlayer <= 2) {
+      // Place selected block
+      world[tileY][tileX] = player.selectedBlock;
+    }
+  });
+
+  // Hotbar UI
+  const hotbarDiv = document.getElementById('hotbar');
+  INVENTORY.forEach((blockId, i) => {
+    const slot = document.createElement('div');
+    slot.classList.add('slot');
+    if(i === 0) slot.classList.add('selected');
+    slot.dataset.blockId = blockId;
+    slot.innerHTML = `<img src="${getBlockIcon(blockId)}" alt="block" />`;
+    slot.addEventListener('click', () => {
+      player.selectedBlock = blockId;
+      document.querySelectorAll('.slot').forEach(s => s.classList.remove('selected'));
+      slot.classList.add('selected');
+    });
+    hotbarDiv.appendChild(slot);
+  });
+
+  // Change hotbar with number keys
+  window.addEventListener('keydown', e => {
+    if(['1','2','3'].includes(e.key)) {
+      const idx = parseInt(e.key) - 1;
+      if(idx < INVENTORY.length) {
+        player.selectedBlock = INVENTORY[idx];
+        document.querySelectorAll('.slot').forEach(s => s.classList.remove('selected'));
+        document.querySelectorAll('.slot')[idx].classList.add('selected');
+      }
+    }
+  });
+
+  // Block icons (simple colored squares as base64 PNGs)
+  function getBlockIcon(blockId) {
+    // For simplicity, generate data URI for colored square
+    const colors = {
+      1: '#7b4f1d',
+      2: '#3cb043',
+      3: '#666666'
+    };
+    const color = colors[blockId] || '#000000';
+    const canvasIcon = document.createElement('canvas');
+    canvasIcon.width = 32;
+    canvasIcon.height = 32;
+    const ctxIcon = canvasIcon.getContext('2d');
+    ctxIcon.fillStyle = color;
+    ctxIcon.fillRect(0,0,32,32);
+    return canvasIcon.toDataURL();
+  }
+
+  // Player draw
+  function drawPlayer(ctx) {
+    ctx.fillStyle = '#0000ff';
+    ctx.fillRect(player.px + 2, player.py + 2, player.width, player.height);
+    // eyes
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(player.px + 8, player.py + 10, 5, 5);
+    ctx.fillRect(player.px + 18, player.py + 10, 5, 5);
+  }
+
+  // Draw world
+  function drawWorld(ctx) {
+    for(let y=0; y<WORLD_H; y++) {
+      for(let x=0; x<WORLD_W; x++) {
+        let tile = world[y][x];
+        ctx.fillStyle = TILE_TYPES[tile].color;
+        ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+        // tile borders
+        if(tile !== 0) {
+          ctx.strokeStyle = '#222';
+          ctx.strokeRect(x * TILE, y * TILE, TILE, TILE);
+        }
+      }
+    }
+  }
+
+  // Game loop
+  let lastTime = performance.now();
+  function gameLoop(time) {
+    const delta = (time - lastTime) / 1000;
+    lastTime = time;
+
+    // Move player
+    let dx = 0, dy = 0;
+    if(keys['w'] || keys['arrowup']) dy -= player.speed;
+    if(keys['s'] || keys['arrowdown']) dy += player.speed;
+    if(keys['a'] || keys['arrowleft']) dx -= player.speed;
+    if(keys['d'] || keys['arrowright']) dx += player.speed;
+
+    if(dx !== 0 || dy !== 0) {
+      let nx = player.px + dx;
+      let ny = player.py + dy;
+
+      // Keep player inside world bounds
+      nx = Math.min(Math.max(nx, 0), (WORLD_W - 1) * TILE);
+      ny = Math.min(Math.max(ny, 0), (WORLD_H - 1) * TILE);
+
+      player.px = nx;
+      player.py = ny;
+      player.x = Math.floor(player.px / TILE);
+      player.y = Math.floor(player.py / TILE);
+    }
+
+    // Update mobs
+    mobs.forEach(m => m.update(delta));
+
+    // Draw everything
+    drawWorld(ctx);
+    mobs.forEach(m => m.draw(ctx));
+    drawPlayer(ctx);
+
+    // HUD (simple text)
+    ctx.fillStyle = '#000';
+    ctx.font = '14px Arial';
+    ctx.fillText(`Use WASD or arrows to move. Click blocks to mine/place. Click mobs nearby to sting!`, 10, 20);
+
+    requestAnimationFrame(gameLoop);
+  }
+
+  requestAnimationFrame(gameLoop);
+})();
+</script>
+
+</body>
+</html>
